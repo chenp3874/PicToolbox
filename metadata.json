@@ -1,5 +1,11 @@
 {
   "name": "PicToolbox",
-  "description": "An offline, browser-based image processing toolbox featuring batch editing, watermarking, resizing, and privacy filters.",
+  "short_name": "PicToolbox",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "description": "无需安装、完全离线、操作简单的网页图片处理工具",
+  "icons": [],
   "requestFramePermissions": []
 }
