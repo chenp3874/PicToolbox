@@ -20,13 +20,15 @@
         }
       }
     </script>
-  <script type="importmap">
+    <!-- Babel for in-browser compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script type="importmap">
 {
   "imports": {
-    "react/": "https://esm.sh/react@^19.2.1/",
     "react": "https://esm.sh/react@^19.2.1",
-    "lucide-react": "https://esm.sh/lucide-react@^0.559.0",
     "react-dom/": "https://esm.sh/react-dom@^19.2.1/",
+    "react/": "https://esm.sh/react@^19.2.1/",
+    "lucide-react": "https://esm.sh/lucide-react@^0.559.0",
     "jszip": "https://esm.sh/jszip@^3.10.1",
     "file-saver": "https://esm.sh/file-saver@^2.0.5"
   }
@@ -35,5 +37,1111 @@
 </head>
   <body class="bg-gray-900 text-gray-100 overflow-hidden">
     <div id="root"></div>
+
+    <script type="text/babel" data-type="module" data-presets="typescript,react">
+      import React, { useState, useEffect, useRef } from 'https://esm.sh/react@18.2.0';
+      import { createRoot } from 'https://esm.sh/react-dom@18.2.0/client';
+      import { 
+        Plus, X, Image as ImageIcon, Sliders, Maximize, Type, Download, 
+        Sun, Moon, RotateCw, FlipHorizontal, FlipVertical, Copy, 
+        RefreshCcw, CheckSquare, Layers, Check 
+      } from 'https://esm.sh/lucide-react@0.292.0';
+      import JSZip from 'https://esm.sh/jszip@3.10.1';
+      // Fix: file-saver export is default in esm.sh
+      import FileSaverRaw from 'https://esm.sh/file-saver@2.0.5';
+
+      // Shim to ensure saveAs is available and FileSaver.saveAs works as used in the code
+      const saveAs = FileSaverRaw.saveAs || FileSaverRaw;
+      const FileSaver = { saveAs };
+
+      // --- types.ts ---
+      interface EditState {
+        brightness: number;
+        contrast: number;
+        rotate: number;
+        flipX: boolean;
+        flipY: boolean;
+        watermarkText: string;
+        watermarkColor: string;
+        watermarkSize: number;
+        watermarkOpacity: number;
+        watermarkPosition: 'center' | 'tl' | 'tr' | 'bl' | 'br';
+        resizeWidth: number | null;
+        resizeHeight: number | null;
+        mosaicRects: Array<{ x: number; y: number; w: number; h: number }>;
+      }
+
+      interface AppImage {
+        id: string;
+        file: File;
+        previewUrl: string;
+        name: string;
+        type: string;
+        originalWidth: number;
+        originalHeight: number;
+        edits: EditState;
+      }
+
+      type ToolType = 'adjust' | 'resize' | 'watermark' | 'mosaic' | 'export';
+
+      const DEFAULT_EDITS: EditState = {
+        brightness: 0,
+        contrast: 0,
+        rotate: 0,
+        flipX: false,
+        flipY: false,
+        watermarkText: '',
+        watermarkColor: '#ffffff',
+        watermarkSize: 24,
+        watermarkOpacity: 0.8,
+        watermarkPosition: 'br',
+        resizeWidth: null,
+        resizeHeight: null,
+        mosaicRects: [],
+      };
+
+      // --- utils/processor.ts ---
+      const processImage = async (
+        img: AppImage,
+        format: 'image/jpeg' | 'image/png' = 'image/jpeg',
+        quality: number = 0.9
+      ): Promise<Blob | null> => {
+        return new Promise((resolve, reject) => {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          
+          if (!ctx) {
+            reject(new Error('Cannot get canvas context'));
+            return;
+          }
+
+          const image = new Image();
+          image.crossOrigin = 'anonymous';
+          image.src = img.previewUrl;
+
+          image.onload = () => {
+            // 1. Calculate dimensions
+            let targetWidth = img.edits.resizeWidth || img.originalWidth;
+            let targetHeight = img.edits.resizeHeight || img.originalHeight;
+            
+            if (img.edits.resizeWidth && !img.edits.resizeHeight) {
+              targetHeight = (img.originalHeight / img.originalWidth) * targetWidth;
+            } else if (!img.edits.resizeWidth && img.edits.resizeHeight) {
+              targetWidth = (img.originalWidth / img.originalHeight) * targetHeight;
+            }
+
+            const angleInRadians = (img.edits.rotate * Math.PI) / 180;
+            const absCos = Math.abs(Math.cos(angleInRadians));
+            const absSin = Math.abs(Math.sin(angleInRadians));
+            
+            const rotatedWidth = targetWidth * absCos + targetHeight * absSin;
+            const rotatedHeight = targetWidth * absSin + targetHeight * absCos;
+
+            canvas.width = rotatedWidth;
+            canvas.height = rotatedHeight;
+
+            // 2. Filters & Rotation
+            ctx.save();
+            
+            if (format === 'image/jpeg') {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+
+            ctx.translate(canvas.width / 2, canvas.height / 2);
+            ctx.rotate(angleInRadians);
+            ctx.scale(img.edits.flipX ? -1 : 1, img.edits.flipY ? -1 : 1);
+
+            const brightness = 100 + img.edits.brightness;
+            const contrast = 100 + img.edits.contrast;
+            ctx.filter = `brightness(${brightness}%) contrast(${contrast}%)`;
+
+            ctx.drawImage(
+              image, 
+              -targetWidth / 2, 
+              -targetHeight / 2, 
+              targetWidth, 
+              targetHeight
+            );
+
+            ctx.restore();
+
+            // 3. Watermark
+            if (img.edits.watermarkText) {
+              const fontSize = Math.max(12, (targetWidth * img.edits.watermarkSize) / 500);
+              ctx.font = `bold ${fontSize}px sans-serif`;
+              ctx.fillStyle = img.edits.watermarkColor;
+              ctx.globalAlpha = img.edits.watermarkOpacity;
+              ctx.textBaseline = 'middle';
+              
+              const text = img.edits.watermarkText;
+              const textMetrics = ctx.measureText(text);
+              const padding = fontSize;
+
+              let x = 0;
+              let y = 0;
+
+              switch (img.edits.watermarkPosition) {
+                case 'tl': x = padding; y = padding; break;
+                case 'tr': x = canvas.width - textMetrics.width - padding; y = padding; break;
+                case 'bl': x = padding; y = canvas.height - padding; break;
+                case 'br': x = canvas.width - textMetrics.width - padding; y = canvas.height - padding; break;
+                case 'center': 
+                default:
+                  x = (canvas.width - textMetrics.width) / 2;
+                  y = canvas.height / 2;
+              }
+
+              ctx.fillText(text, x, y);
+            }
+
+            canvas.toBlob((blob) => {
+              resolve(blob);
+            }, format, quality);
+          };
+
+          image.onerror = (err) => reject(err);
+        });
+      };
+
+      const generateFilename = (originalName: string, format: string, suffix: string = '') => {
+        const namePart = originalName.substring(0, originalName.lastIndexOf('.'));
+        const ext = format === 'image/jpeg' ? 'jpg' : 'png';
+        return `${namePart}${suffix}.${ext}`;
+      };
+
+      // --- components/HelpModal.tsx ---
+      const HelpModal = ({ isOpen, onClose }) => {
+        if (!isOpen) return null;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+            <div className="bg-gray-900 border border-gray-700 rounded-xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[85vh] animate-in zoom-in-95 duration-200">
+              <div className="p-5 border-b border-gray-700 flex justify-between items-center bg-gray-800 rounded-t-xl">
+                <div className="flex items-center gap-3">
+                   <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
+                     <svg className="w-5 h-5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                     </svg>
+                   </div>
+                   <h2 className="text-xl font-bold text-white">功能使用说明</h2>
+                </div>
+                <button onClick={onClose} className="text-gray-400 hover:text-white transition-colors p-1 hover:bg-gray-700 rounded-lg">
+                  <X size={24} />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-8 custom-scrollbar">
+                <section className="space-y-4">
+                  <h3 className="text-lg font-semibold text-blue-400 flex items-center gap-2">
+                    <ImageIcon size={20}/> 基础操作
+                  </h3>
+                  <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50 space-y-2 text-sm text-gray-300">
+                    <p>• <strong className="text-white">上传图片：</strong> 点击左侧栏的“上传图片”按钮或直接拖拽图片到页面中。</p>
+                    <p>• <strong className="text-white">选择图片：</strong> 在左侧列表中点击图片即可切换当前编辑对象。</p>
+                    <p>• <strong className="text-white">离线安全：</strong> 所有操作均在浏览器本地完成，图片不会上传至服务器，请放心使用。</p>
+                  </div>
+                </section>
+
+                <section className="space-y-4">
+                  <h3 className="text-lg font-semibold text-green-400 flex items-center gap-2">
+                    <Sliders size={20}/> 编辑功能
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                     <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50">
+                        <h4 className="font-medium text-white mb-2 flex items-center gap-2"><Sliders size={16}/> 调整与变换</h4>
+                        <ul className="text-sm text-gray-400 space-y-1 list-disc list-inside">
+                          <li>调整亮度与对比度</li>
+                          <li>图片旋转 (90°)</li>
+                          <li>水平或垂直翻转</li>
+                        </ul>
+                     </div>
+                     <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50">
+                        <h4 className="font-medium text-white mb-2 flex items-center gap-2"><Maximize size={16}/> 尺寸修改</h4>
+                        <ul className="text-sm text-gray-400 space-y-1 list-disc list-inside">
+                          <li>自定义宽度和高度</li>
+                          <li>支持锁定比例缩放</li>
+                        </ul>
+                     </div>
+                     <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50">
+                        <h4 className="font-medium text-white mb-2 flex items-center gap-2"><Type size={16}/> 水印添加</h4>
+                        <ul className="text-sm text-gray-400 space-y-1 list-disc list-inside">
+                          <li>添加自定义文字水印</li>
+                          <li>调整透明度、颜色</li>
+                          <li>设置9个方位位置</li>
+                        </ul>
+                     </div>
+                  </div>
+                </section>
+
+                <section className="space-y-4">
+                  <h3 className="text-lg font-semibold text-purple-400 flex items-center gap-2">
+                    <Layers size={20}/> 批量处理
+                  </h3>
+                  <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50 space-y-2 text-sm text-gray-300">
+                    <p>PicToolbox 强大的批量功能让效率倍增：</p>
+                    <ul className="list-disc list-inside space-y-1 ml-2 text-gray-400">
+                       <li><strong className="text-white">批量尺寸：</strong> 在尺寸工具中设置好参数后，点击“批量应用”可将尺寸规则应用到选中的多张图片。</li>
+                       <li><strong className="text-white">批量水印：</strong> 设置好水印样式后，一键应用到所有图片。</li>
+                       <li><strong className="text-white">一键重置：</strong> 支持撤销所有图片的修改，恢复原始状态。</li>
+                    </ul>
+                  </div>
+                </section>
+
+                <section className="space-y-4">
+                  <h3 className="text-lg font-semibold text-orange-400 flex items-center gap-2">
+                    <Download size={20}/> 导出与保存
+                  </h3>
+                  <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700/50 space-y-2 text-sm text-gray-300">
+                    <p>• <strong className="text-white">单张导出：</strong> 支持导出为 JPG (体积小) 或 PNG (无损) 格式。</p>
+                    <p>• <strong className="text-white">批量打包：</strong> 点击“打包下载全部”，系统会自动将所有处理后的图片打包成 ZIP 文件供您下载。</p>
+                  </div>
+                </section>
+              </div>
+
+              <div className="p-5 border-t border-gray-700 bg-gray-800 rounded-b-xl flex justify-end">
+                <button 
+                  onClick={onClose} 
+                  className="px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors font-medium shadow-lg shadow-blue-900/20"
+                >
+                  我明白了
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      // --- components/BatchSelectionModal.tsx ---
+      const BatchSelectionModal = ({
+        isOpen,
+        onClose,
+        onConfirm,
+        images,
+        currentId,
+        title = "批量应用设置"
+      }) => {
+        const [selectedIds, setSelectedIds] = useState([]);
+
+        useEffect(() => {
+          if (isOpen) {
+            setSelectedIds(images.map(i => i.id));
+          }
+        }, [isOpen, images]);
+
+        if (!isOpen) return null;
+
+        const toggleAll = () => {
+          if (selectedIds.length === images.length) {
+            setSelectedIds([]);
+          } else {
+            setSelectedIds(images.map(i => i.id));
+          }
+        };
+
+        const toggleOne = (id) => {
+          if (selectedIds.includes(id)) {
+            setSelectedIds(prev => prev.filter(i => i !== id));
+          } else {
+            setSelectedIds(prev => [...prev, id]);
+          }
+        };
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+            <div className="bg-gray-900 border border-gray-700 rounded-xl shadow-2xl w-full max-w-lg flex flex-col max-h-[80vh] animate-in zoom-in-95 duration-200">
+              <div className="p-4 border-b border-gray-700 flex justify-between items-center bg-gray-800 rounded-t-xl">
+                <h3 className="font-bold text-white">{title}</h3>
+                <button onClick={onClose} className="text-gray-400 hover:text-white transition-colors">
+                  <X size={20} />
+                </button>
+              </div>
+              
+              <div className="p-3 border-b border-gray-700 bg-gray-800/50">
+                 <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-300 hover:text-white select-none">
+                    <input 
+                      type="checkbox" 
+                      checked={selectedIds.length === images.length && images.length > 0}
+                      onChange={toggleAll}
+                      className="w-4 h-4 rounded border-gray-600 bg-gray-700 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    />
+                    <span className="font-medium">全选所有图片 ({selectedIds.length}/{images.length})</span>
+                 </label>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-3 space-y-2 custom-scrollbar">
+                 {images.length === 0 ? (
+                   <div className="text-center text-gray-500 py-8">无图片可选</div>
+                 ) : images.map(img => (
+                   <label 
+                      key={img.id} 
+                      className={`flex items-center gap-3 p-2 rounded-lg cursor-pointer border transition-all select-none ${
+                        selectedIds.includes(img.id) 
+                          ? 'bg-blue-900/20 border-blue-500/50 hover:bg-blue-900/30' 
+                          : 'bg-gray-800 border-gray-700 hover:bg-gray-700 hover:border-gray-600'
+                      }`}
+                   >
+                      <input 
+                        type="checkbox"
+                        checked={selectedIds.includes(img.id)}
+                        onChange={() => toggleOne(img.id)}
+                        className="w-4 h-4 rounded border-gray-600 bg-gray-700 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                      />
+                      <div className="w-10 h-10 bg-gray-950 rounded overflow-hidden flex-shrink-0 border border-gray-700">
+                        <img src={img.previewUrl} className="w-full h-full object-cover" alt={img.name} />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                         <div className="flex items-center gap-2">
+                           <p className="text-sm text-gray-200 truncate font-medium">{img.name}</p>
+                           {img.id === currentId && (
+                              <span className="text-[10px] bg-blue-600/30 text-blue-200 px-1.5 py-0.5 rounded border border-blue-500/30">当前</span>
+                           )}
+                         </div>
+                         <p className="text-xs text-gray-500">{img.originalWidth} x {img.originalHeight}</p>
+                      </div>
+                   </label>
+                 ))}
+              </div>
+
+              <div className="p-4 border-t border-gray-700 flex justify-end gap-3 bg-gray-800 rounded-b-xl">
+                <button 
+                  onClick={onClose} 
+                  className="px-4 py-2 text-sm text-gray-300 hover:text-white hover:bg-gray-700 rounded-lg transition-colors"
+                >
+                  取消
+                </button>
+                <button 
+                  onClick={() => onConfirm(selectedIds)}
+                  disabled={selectedIds.length === 0}
+                  className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 transition-colors shadow-lg shadow-blue-900/20"
+                >
+                  <Check size={16} />
+                  确认应用
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      // --- components/Sidebar.tsx ---
+      const Sidebar = ({
+        images,
+        selectedId,
+        onSelect,
+        onRemove,
+        onUpload,
+      }) => {
+        return (
+          <div className="w-64 bg-gray-900 border-r border-gray-700 flex flex-col h-full">
+            <div className="p-4 border-b border-gray-700">
+              <h2 className="text-lg font-bold text-white mb-4">图片列表 ({images.length})</h2>
+              <label className="flex items-center justify-center w-full h-12 bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer transition-colors">
+                <Plus className="w-5 h-5 mr-2" />
+                <span className="font-medium">上传图片</span>
+                <input
+                  type="file"
+                  className="hidden"
+                  accept="image/png, image/jpeg, image/webp"
+                  multiple
+                  onChange={onUpload}
+                />
+              </label>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-2">
+              {images.length === 0 && (
+                <div className="text-center text-gray-500 mt-10">
+                  <ImageIcon className="w-12 h-12 mx-auto mb-2 opacity-50" />
+                  <p className="text-sm">暂无图片</p>
+                  <p className="text-xs">支持批量上传</p>
+                </div>
+              )}
+              
+              {images.map((img) => (
+                <div
+                  key={img.id}
+                  onClick={() => onSelect(img.id)}
+                  className={`relative group flex items-center p-2 rounded-lg cursor-pointer border transition-all ${
+                    selectedId === img.id
+                      ? 'bg-gray-800 border-blue-500 shadow-md'
+                      : 'bg-transparent border-transparent hover:bg-gray-800'
+                  }`}
+                >
+                  <div className="w-12 h-12 flex-shrink-0 bg-gray-950 rounded overflow-hidden mr-3">
+                    <img
+                      src={img.previewUrl}
+                      alt={img.name}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-gray-200 truncate">
+                      {img.name}
+                    </p>
+                    <p className="text-xs text-gray-500">
+                      {img.originalWidth} x {img.originalHeight}
+                    </p>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemove(img.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-400 text-gray-400 transition-opacity"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      };
+
+      // --- components/CanvasArea.tsx ---
+      const CanvasArea = ({ image }) => {
+        const containerRef = useRef(null);
+        
+        if (!image) {
+          return (
+            <div className="flex-1 flex items-center justify-center bg-gray-950 text-gray-500 flex-col">
+              <p className="text-lg mb-2">👋 欢迎使用图片工具箱</p>
+              <p className="text-sm">从左侧上传图片开始编辑</p>
+            </div>
+          );
+        }
+
+        const transformStyle = {
+          transform: `
+            rotate(${image.edits.rotate}deg) 
+            scaleX(${image.edits.flipX ? -1 : 1}) 
+            scaleY(${image.edits.flipY ? -1 : 1})
+          `,
+          filter: `brightness(${100 + image.edits.brightness}%) contrast(${100 + image.edits.contrast}%)`,
+        };
+
+        return (
+          <div className="flex-1 bg-gray-950 relative overflow-hidden flex items-center justify-center p-8">
+            <div 
+              ref={containerRef}
+              className="relative shadow-2xl transition-all duration-200"
+              style={{
+                maxWidth: '100%',
+                maxHeight: '100%',
+              }}
+            >
+              <img
+                src={image.previewUrl}
+                alt="Preview"
+                className="max-w-full max-h-[80vh] object-contain block bg-white" 
+                style={transformStyle}
+              />
+
+              {image.edits.watermarkText && (
+                <div
+                  className="absolute inset-0 pointer-events-none overflow-hidden"
+                >
+                   <div 
+                      className="absolute"
+                      style={{
+                          color: image.edits.watermarkColor,
+                          opacity: image.edits.watermarkOpacity,
+                          fontSize: `${image.edits.watermarkSize}px`,
+                          fontWeight: 'bold',
+                          top: image.edits.watermarkPosition.includes('t') ? '20px' : image.edits.watermarkPosition === 'center' ? '50%' : undefined,
+                          bottom: image.edits.watermarkPosition.includes('b') ? '20px' : undefined,
+                          left: image.edits.watermarkPosition.includes('l') ? '20px' : image.edits.watermarkPosition === 'center' ? '50%' : undefined,
+                          right: image.edits.watermarkPosition.includes('r') ? '20px' : undefined,
+                          transform: image.edits.watermarkPosition === 'center' ? 'translate(-50%, -50%)' : 'none',
+                          textShadow: '0 2px 4px rgba(0,0,0,0.5)'
+                      }}
+                   >
+                       {image.edits.watermarkText}
+                   </div>
+                </div>
+              )}
+            </div>
+
+            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-gray-800/80 backdrop-blur px-4 py-2 rounded-full text-xs text-gray-300">
+              预览模式 • {image.originalWidth} x {image.originalHeight} px
+            </div>
+          </div>
+        );
+      };
+
+      // --- components/ToolsPanel.tsx ---
+      const ToolsPanel = ({
+        image,
+        images,
+        activeTool,
+        setActiveTool,
+        updateEdits,
+        onBatchUpdate,
+        isProcessing,
+        setProcessing
+      }) => {
+        const [isBatchModalOpen, setIsBatchModalOpen] = useState(false);
+        const [pendingBatchEdits, setPendingBatchEdits] = useState(null);
+        const [batchModalTitle, setBatchModalTitle] = useState("批量应用");
+
+        const handleDownloadSingle = async (format) => {
+          if (!image) return;
+          setProcessing(true);
+          try {
+            const blob = await processImage(image, format, format === 'image/jpeg' ? 0.9 : 1);
+            if (blob) {
+              FileSaver.saveAs(blob, generateFilename(image.name, format, '_edited'));
+            }
+          } catch (e) {
+            console.error(e);
+            alert('Error saving image');
+          } finally {
+            setProcessing(false);
+          }
+        };
+
+        const handleBatchDownload = async () => {
+          if (images.length === 0) return;
+          setProcessing(true);
+          const zip = new JSZip();
+          
+          try {
+            for (let i = 0; i < images.length; i++) {
+              const img = images[i];
+              const blob = await processImage(img, 'image/jpeg', 0.9);
+              if (blob) {
+                zip.file(generateFilename(img.name, 'image/jpeg', `_${i+1}`), blob);
+              }
+            }
+            
+            const content = await zip.generateAsync({ type: "blob" });
+            FileSaver.saveAs(content, "images_toolbox_batch.zip");
+          } catch (e) {
+              console.error(e);
+              alert('Batch processing failed');
+          } finally {
+            setProcessing(false);
+          }
+        };
+
+        const openBatchModal = (title, edits) => {
+           setBatchModalTitle(title);
+           setPendingBatchEdits(edits);
+           setIsBatchModalOpen(true);
+        };
+
+        const handleBatchConfirm = (ids) => {
+          if (pendingBatchEdits) {
+            onBatchUpdate(pendingBatchEdits, ids);
+          }
+          setIsBatchModalOpen(false);
+          setPendingBatchEdits(null);
+        };
+
+        const renderContent = () => {
+          if (!image) {
+            return (
+              <div className="flex flex-col items-center justify-center h-64 text-gray-500 text-sm">
+                <p>请选择一张图片进行编辑</p>
+              </div>
+            );
+          }
+
+          switch (activeTool) {
+            case 'adjust':
+              return (
+                <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
+                  <div className="space-y-4">
+                    <h3 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">光效</h3>
+                    <div>
+                      <div className="flex justify-between mb-2">
+                        <label className="text-sm flex items-center gap-2"><Sun size={14}/> 亮度</label>
+                        <span className="text-xs text-gray-500">{image.edits.brightness}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="-100"
+                        max="100"
+                        value={image.edits.brightness}
+                        onChange={(e) => updateEdits({ brightness: Number(e.target.value) })}
+                        className="w-full h-1 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between mb-2">
+                        <label className="text-sm flex items-center gap-2"><Moon size={14}/> 对比度</label>
+                        <span className="text-xs text-gray-500">{image.edits.contrast}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="-100"
+                        max="100"
+                        value={image.edits.contrast}
+                        onChange={(e) => updateEdits({ contrast: Number(e.target.value) })}
+                        className="w-full h-1 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    <h3 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">变换</h3>
+                    <div className="grid grid-cols-3 gap-2">
+                       <button 
+                         onClick={() => updateEdits({ rotate: (image.edits.rotate + 90) % 360 })}
+                         className="p-2 bg-gray-800 rounded hover:bg-gray-700 flex flex-col items-center gap-1 text-xs"
+                       >
+                         <RotateCw size={16}/> 旋转
+                       </button>
+                       <button 
+                         onClick={() => updateEdits({ flipX: !image.edits.flipX })}
+                         className={`p-2 rounded hover:bg-gray-700 flex flex-col items-center gap-1 text-xs ${image.edits.flipX ? 'bg-blue-600' : 'bg-gray-800'}`}
+                       >
+                         <FlipHorizontal size={16}/> 水平
+                       </button>
+                       <button 
+                         onClick={() => updateEdits({ flipY: !image.edits.flipY })}
+                         className={`p-2 rounded hover:bg-gray-700 flex flex-col items-center gap-1 text-xs ${image.edits.flipY ? 'bg-blue-600' : 'bg-gray-800'}`}
+                       >
+                         <FlipVertical size={16}/> 垂直
+                       </button>
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-gray-800 grid grid-cols-2 gap-2">
+                      <button 
+                        onClick={() => updateEdits({ 
+                          brightness: DEFAULT_EDITS.brightness, 
+                          contrast: DEFAULT_EDITS.contrast, 
+                          rotate: DEFAULT_EDITS.rotate, 
+                          flipX: DEFAULT_EDITS.flipX, 
+                          flipY: DEFAULT_EDITS.flipY 
+                        })}
+                        className="bg-gray-800 hover:bg-gray-700 text-gray-300 py-2 rounded text-xs flex items-center justify-center gap-2"
+                      >
+                        <RefreshCcw size={14} /> 重置当前
+                      </button>
+                      <button 
+                        onClick={() => openBatchModal("重置所有调整", { 
+                          brightness: DEFAULT_EDITS.brightness, 
+                          contrast: DEFAULT_EDITS.contrast, 
+                          rotate: DEFAULT_EDITS.rotate, 
+                          flipX: DEFAULT_EDITS.flipX, 
+                          flipY: DEFAULT_EDITS.flipY 
+                        })}
+                        className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-900/50 py-2 rounded text-xs flex items-center justify-center gap-2"
+                      >
+                        <RefreshCcw size={14} /> 重置所有
+                      </button>
+                  </div>
+                </div>
+              );
+
+            case 'resize':
+              return (
+                <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
+                   <div className="space-y-4">
+                     <h3 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">尺寸 (px)</h3>
+                     <div className="grid grid-cols-2 gap-4">
+                        <div>
+                          <label className="text-xs text-gray-500 mb-1 block">宽度</label>
+                          <input 
+                            type="number" 
+                            value={image.edits.resizeWidth || image.originalWidth}
+                            onChange={(e) => updateEdits({ resizeWidth: Number(e.target.value) })}
+                            className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-xs text-gray-500 mb-1 block">高度</label>
+                          <input 
+                            type="number" 
+                            value={image.edits.resizeHeight || image.originalHeight}
+                            onChange={(e) => updateEdits({ resizeHeight: Number(e.target.value) })}
+                            className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+                          />
+                        </div>
+                     </div>
+                     <div className="flex items-center gap-2 text-xs text-gray-500">
+                       <span>原始: {image.originalWidth} x {image.originalHeight}</span>
+                     </div>
+                     
+                     <div className="pt-2 space-y-2">
+                       <button 
+                         onClick={() => openBatchModal("批量应用尺寸", {
+                           resizeWidth: image.edits.resizeWidth,
+                           resizeHeight: image.edits.resizeHeight
+                         })}
+                         className="w-full bg-blue-600 hover:bg-blue-500 text-white py-2 rounded text-xs flex items-center justify-center gap-2 transition-colors font-medium"
+                       >
+                         <Copy size={14} />
+                         批量应用当前尺寸
+                       </button>
+                       
+                       <div className="grid grid-cols-2 gap-2">
+                          <button 
+                            onClick={() => updateEdits({ resizeWidth: null, resizeHeight: null })}
+                            className="bg-gray-800 hover:bg-gray-700 text-gray-300 py-2 rounded text-xs flex items-center justify-center gap-2"
+                          >
+                            <RefreshCcw size={14} /> 重置当前
+                          </button>
+                          <button 
+                            onClick={() => openBatchModal("重置所有尺寸", { resizeWidth: null, resizeHeight: null })}
+                            className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-900/50 py-2 rounded text-xs flex items-center justify-center gap-2"
+                          >
+                            <RefreshCcw size={14} /> 重置所有
+                          </button>
+                       </div>
+                     </div>
+                   </div>
+                </div>
+              );
+
+            case 'watermark':
+              return (
+                <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
+                   <div className="space-y-4">
+                     <h3 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">文字水印</h3>
+                     <textarea 
+                        placeholder="输入水印文字..."
+                        value={image.edits.watermarkText}
+                        onChange={(e) => updateEdits({ watermarkText: e.target.value })}
+                        className="w-full bg-gray-800 border border-gray-700 rounded p-3 text-sm focus:border-blue-500 outline-none h-20 resize-none"
+                     />
+                     
+                     <div>
+                        <label className="text-xs text-gray-500 mb-2 block">不透明度</label>
+                        <input
+                          type="range"
+                          min="0"
+                          max="1"
+                          step="0.1"
+                          value={image.edits.watermarkOpacity}
+                          onChange={(e) => updateEdits({ watermarkOpacity: Number(e.target.value) })}
+                          className="w-full h-1 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+                        />
+                     </div>
+
+                     <div>
+                        <label className="text-xs text-gray-500 mb-2 block">颜色</label>
+                        <div className="flex gap-2">
+                          {['#ffffff', '#000000', '#ff0000', '#ffff00', '#00ff00', '#0000ff'].map(c => (
+                            <button
+                              key={c}
+                              onClick={() => updateEdits({ watermarkColor: c })}
+                              className={`w-6 h-6 rounded-full border border-gray-600 ${image.edits.watermarkColor === c ? 'ring-2 ring-blue-500' : ''}`}
+                              style={{ backgroundColor: c }}
+                            />
+                          ))}
+                        </div>
+                     </div>
+
+                     <div>
+                       <label className="text-xs text-gray-500 mb-2 block">位置</label>
+                       <div className="grid grid-cols-3 gap-2 w-24">
+                          {['tl', 't', 'tr', 'l', 'center', 'r', 'bl', 'b', 'br'].map(pos => {
+                             if (!['tl', 'tr', 'center', 'bl', 'br'].includes(pos)) return <div key={pos}/>;
+                             return (
+                               <button
+                                 key={pos}
+                                 onClick={() => updateEdits({ watermarkPosition: pos })}
+                                 className={`w-6 h-6 rounded border border-gray-700 ${image.edits.watermarkPosition === pos ? 'bg-blue-600 border-blue-600' : 'hover:bg-gray-800'}`}
+                               />
+                             )
+                          })}
+                       </div>
+                     </div>
+
+                     <div className="pt-2 space-y-2">
+                       <button 
+                         onClick={() => openBatchModal("批量应用水印", {
+                           watermarkText: image.edits.watermarkText,
+                           watermarkOpacity: image.edits.watermarkOpacity,
+                           watermarkColor: image.edits.watermarkColor,
+                           watermarkPosition: image.edits.watermarkPosition
+                         })}
+                         className="w-full bg-blue-600 hover:bg-blue-500 text-white py-2 rounded text-xs flex items-center justify-center gap-2 transition-colors font-medium"
+                       >
+                         <CheckSquare size={14} />
+                         批量应用当前水印
+                       </button>
+                       
+                       <div className="grid grid-cols-2 gap-2">
+                          <button 
+                            onClick={() => updateEdits({ 
+                              watermarkText: '',
+                              watermarkOpacity: DEFAULT_EDITS.watermarkOpacity,
+                              watermarkColor: DEFAULT_EDITS.watermarkColor,
+                              watermarkPosition: DEFAULT_EDITS.watermarkPosition
+                            })}
+                            className="bg-gray-800 hover:bg-gray-700 text-gray-300 py-2 rounded text-xs flex items-center justify-center gap-2"
+                          >
+                            <RefreshCcw size={14} /> 重置当前
+                          </button>
+                          <button 
+                            onClick={() => openBatchModal("重置所有水印", { 
+                              watermarkText: '',
+                              watermarkOpacity: DEFAULT_EDITS.watermarkOpacity,
+                              watermarkColor: DEFAULT_EDITS.watermarkColor,
+                              watermarkPosition: DEFAULT_EDITS.watermarkPosition
+                            })}
+                            className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-900/50 py-2 rounded text-xs flex items-center justify-center gap-2"
+                          >
+                            <RefreshCcw size={14} /> 重置所有
+                          </button>
+                       </div>
+                     </div>
+                   </div>
+                </div>
+              );
+
+            case 'export':
+              return (
+                <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
+                  <div className="p-4 bg-gray-800 rounded-lg space-y-4">
+                    <h3 className="font-bold text-white">单张导出</h3>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button 
+                        onClick={() => handleDownloadSingle('image/jpeg')}
+                        disabled={isProcessing}
+                        className="bg-blue-600 hover:bg-blue-500 text-white py-2 rounded text-sm disabled:opacity-50"
+                      >
+                        下载 JPG
+                      </button>
+                      <button 
+                        onClick={() => handleDownloadSingle('image/png')}
+                        disabled={isProcessing}
+                        className="bg-gray-700 hover:bg-gray-600 text-white py-2 rounded text-sm disabled:opacity-50"
+                      >
+                        下载 PNG
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-4 bg-gray-800/50 border border-gray-700 rounded-lg space-y-4">
+                    <h3 className="font-bold text-gray-200">批量操作</h3>
+                    <p className="text-xs text-gray-500">当前列表中共有 {images.length} 张图片</p>
+                    
+                    <button 
+                        onClick={handleBatchDownload}
+                        disabled={isProcessing || images.length === 0}
+                        className="w-full bg-green-600 hover:bg-green-500 text-white py-3 rounded text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {isProcessing ? '处理中...' : (
+                          <>
+                            <Download size={16} />
+                            打包下载全部 (ZIP)
+                          </>
+                        )}
+                    </button>
+                  </div>
+                </div>
+              );
+              
+            default:
+              return null;
+          }
+        };
+
+        return (
+          <>
+            <div className="w-80 bg-gray-900 border-l border-gray-700 flex flex-col h-full overflow-y-auto flex-shrink-0">
+              <div className="flex border-b border-gray-700 sticky top-0 bg-gray-900 z-10">
+                {[
+                  { id: 'adjust', icon: Sliders, label: '调整' },
+                  { id: 'resize', icon: Maximize, label: '尺寸' },
+                  { id: 'watermark', icon: Type, label: '水印' },
+                  { id: 'export', icon: Download, label: '导出' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTool(tab.id)}
+                    className={`flex-1 py-4 flex flex-col items-center justify-center text-xs gap-1 hover:bg-gray-800 transition-colors ${
+                      activeTool === tab.id ? 'text-blue-500 border-b-2 border-blue-500' : 'text-gray-400'
+                    }`}
+                  >
+                    <tab.icon size={18} />
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="p-6 space-y-8 flex-1">
+                {renderContent()}
+              </div>
+            </div>
+            
+            <BatchSelectionModal 
+              isOpen={isBatchModalOpen}
+              onClose={() => setIsBatchModalOpen(false)}
+              onConfirm={handleBatchConfirm}
+              images={images}
+              currentId={image?.id || null}
+              title={batchModalTitle}
+            />
+          </>
+        );
+      };
+
+      // --- App.tsx ---
+      const App = () => {
+        const [images, setImages] = useState([]);
+        const [selectedId, setSelectedId] = useState(null);
+        const [activeTool, setActiveTool] = useState('adjust');
+        const [isProcessing, setProcessing] = useState(false);
+        const [isHelpOpen, setIsHelpOpen] = useState(false);
+
+        const generateId = () => Math.random().toString(36).substr(2, 9);
+
+        const handleUpload = (e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            const newImages = Array.from(e.target.files).map((file) => {
+              const f = file;
+              return {
+                id: generateId(),
+                file: f,
+                previewUrl: URL.createObjectURL(f),
+                name: f.name,
+                type: f.type,
+                originalWidth: 0, 
+                originalHeight: 0,
+                edits: { ...DEFAULT_EDITS }
+              };
+            });
+
+            newImages.forEach(img => {
+              const i = new Image();
+              i.onload = () => {
+                setImages(prev => prev.map(p => {
+                   if (p.id === img.id) {
+                     return { ...p, originalWidth: i.width, originalHeight: i.height };
+                   }
+                   return p;
+                }));
+              };
+              i.src = img.previewUrl;
+            });
+
+            setImages(prev => [...prev, ...newImages]);
+            if (!selectedId && newImages.length > 0) {
+              setSelectedId(newImages[0].id);
+            }
+          }
+        };
+
+        const handleRemoveImage = (id) => {
+          setImages(prev => prev.filter(img => img.id !== id));
+          if (selectedId === id) {
+            setSelectedId(null);
+          }
+        };
+
+        const handleUpdateEdits = (updates) => {
+          if (!selectedId) return;
+          setImages(prev => prev.map(img => {
+            if (img.id === selectedId) {
+              return { ...img, edits: { ...img.edits, ...updates } };
+            }
+            return img;
+          }));
+        };
+
+        const handleBatchUpdateEdits = (updates, ids) => {
+          setImages(prev => prev.map(img => {
+            if (ids && !ids.includes(img.id)) {
+              return img;
+            }
+            return {
+              ...img,
+              edits: { ...img.edits, ...updates }
+            };
+          }));
+        };
+
+        const selectedImage = images.find(img => img.id === selectedId) || null;
+
+        useEffect(() => {
+          return () => {
+            images.forEach(img => URL.revokeObjectURL(img.previewUrl));
+          };
+        }, []);
+
+        useEffect(() => {
+          const handleBeforeUnload = (e) => {
+            if (images.length > 0) {
+              e.preventDefault();
+              e.returnValue = '';
+            }
+          };
+          window.addEventListener('beforeunload', handleBeforeUnload);
+          return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+        }, [images]);
+
+        return (
+          <div className="flex h-screen w-screen bg-gray-950 text-gray-100 font-sans">
+            <Sidebar 
+              images={images} 
+              selectedId={selectedId}
+              onSelect={setSelectedId}
+              onRemove={handleRemoveImage}
+              onUpload={handleUpload}
+            />
+            
+            <main className="flex-1 flex flex-col relative">
+              <header className="h-14 bg-gray-900 border-b border-gray-700 flex items-center justify-between px-6">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
+                    <svg className="w-5 h-5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                  </div>
+                  <h1 className="font-bold text-lg tracking-tight">PicToolbox</h1>
+                </div>
+                <div className="flex items-center gap-4 text-sm text-gray-400">
+                   <button 
+                      onClick={() => setIsHelpOpen(true)}
+                      className="hover:text-white transition-colors flex items-center gap-1.5"
+                   >
+                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      功能说明
+                   </button>
+                </div>
+              </header>
+
+              <div className="flex-1 flex overflow-hidden">
+                <CanvasArea image={selectedImage} />
+                <ToolsPanel 
+                  image={selectedImage}
+                  images={images}
+                  activeTool={activeTool}
+                  setActiveTool={setActiveTool}
+                  updateEdits={handleUpdateEdits}
+                  onBatchUpdate={handleBatchUpdateEdits}
+                  isProcessing={isProcessing}
+                  setProcessing={setProcessing}
+                />
+              </div>
+            </main>
+            
+            <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
+          </div>
+        );
+      };
+
+      // --- index.tsx logic ---
+      const rootElement = document.getElementById('root');
+      if (!rootElement) {
+        throw new Error("Could not find root element to mount to");
+      }
+
+      const root = createRoot(rootElement);
+      root.render(
+        <React.StrictMode>
+          <App />
+        </React.StrictMode>
+      );
+    </script>
   </body>
 </html>
